@@ -1,0 +1,113 @@
+name: RDP
+on: 
+  workflow_dispatch:
+  schedule:
+    - cron: '0 */6 * * *'  # يعيد التشغيل كل 6 ساعات
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360  # 6 ساعات كحد أقصى
+    
+    steps:
+    - name: Configure Core RDP Settings
+      run: |
+        Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+        Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
+        Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
+        netsh advfirewall firewall delete rule name="RDP-Tailscale"
+        netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
+        Restart-Service -Name TermService -Force
+
+    - name: Create RDP User
+      run: |
+        $password = "admin@123"
+        $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+        if (-not (Get-LocalUser -Name "TOOLBOXLAP" -ErrorAction SilentlyContinue)) {
+            New-LocalUser -Name "TOOLBOXLAP" -Password $securePass -AccountNeverExpires
+        }
+        Add-LocalGroupMember -Group "Administrators" -Member "TOOLBOXLAP"
+        Add-LocalGroupMember -Group "Remote Desktop Users" -Member "TOOLBOXLAP"
+        echo "RDP_CREDS=User: TOOLBOXLAP | Password: $password" >> $env:GITHUB_ENV
+
+    - name: Install Python 3.12
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
+    - name: Upgrade pip
+      run: python -m pip install --upgrade pip setuptools wheel
+
+    - name: Install Essential Python Packages
+      shell: pwsh
+      run: |
+        $packages = @(
+            "requests", "numpy", "pandas", "matplotlib", "scipy",
+            "Flask", "Django", "pytest", "ipython", "cryptography", "pycryptodome"
+        )
+        foreach ($pkg in $packages) {
+            python -m pip install --upgrade $pkg
+        }
+
+    - name: Install Tailscale
+      run: |
+        $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
+        $installerPath = "$env:TEMP\tailscale.msi"
+        Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+        Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+        Remove-Item $installerPath -Force
+
+    - name: Establish Tailscale Connection
+      run: |
+        # الاتصال بشبكة Tailscale
+        & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID --reset
+        
+        $tsIP = $null
+        $retries = 0
+        while (-not $tsIP -and $retries -lt 10) {
+            $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+            if (-not $tsIP) {
+                Write-Host "Waiting for Tailscale IP assignment... ($retries/10)"
+                Start-Sleep -Seconds 3
+                $retries++
+            }
+        }
+        
+        if (-not $tsIP) {
+            Write-Error "Tailscale IP not assigned. Exiting."
+            exit 1
+        }
+        
+        echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+        Write-Host "Tailscale IP: $tsIP"
+
+    - name: Verify RDP Accessibility
+      run: |
+        $tsIP = $env:TAILSCALE_IP
+        Write-Host "Testing RDP connection to: $tsIP"
+        $testResult = Test-NetConnection -ComputerName $tsIP -Port 3389 -InformationLevel Quiet
+        if (-not $testResult) {
+            Write-Error "TCP connection to RDP port 3389 failed"
+            exit 1
+        }
+        Write-Host "RDP is accessible and ready for connection!"
+
+    - name: Monitor Connection
+      run: |
+        $tsIP = $env:TAILSCALE_IP
+        
+        Write-Host "`n=== RDP ACCESS ==="
+        Write-Host "Address: $tsIP"
+        Write-Host "Username: TOOLBOXLAP"
+        Write-Host "Password: admin@123"
+        Write-Host "Session will auto-restart every 6 hours"
+        Write-Host "==================`n"
+        
+        # الانتظار لمدة 5.5 ساعة فقط
+        Start-Sleep -Seconds 19800  # 5.5 ساعة = 19800 ثانية
+
+    - name: Cleanup before restart
+      if: always()
+      run: |
+        Write-Host "Cleaning up Tailscale connection..."
+        & "$env:ProgramFiles\Tailscale\tailscale.exe" down
